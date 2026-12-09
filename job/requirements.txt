@@ -1,0 +1,6 @@
+# Runtime deps for the daily personalization job (GitHub Actions).
+# Installed by the workflow before running job/run_daily.py.
+# psycopg2-binary is the direct-Postgres driver for the Neon events
+# buffer (NEON_DATABASE_URL) — needed for --trending / --recommend /
+# --notify and for the Neon send log. Pure stdlib otherwise.
+psycopg2-binary>=2.9
