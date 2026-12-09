@@ -21,8 +21,11 @@ Pipeline:
                              (1/user/day via the Neon send log, token +
                              30-day history, quiet hours 23:00-08:00
                              Africa/Casablanca, kill-switch)
-    6. --upload            : PUT trending.json + similar-books.json to
-                             archive.org item kotobi-xyz-data (needs S3
+    6. --upload            : PUT trending.json + similar-books.json.gz
+                             (gzipped top-10 index; the plain 67 MB
+                             similar-books.json is NOT uploaded anymore —
+                             decision 2026-12-09, the app reads the .gz)
+                             to archive.org item kotobi-xyz-data (needs S3
                              keys in env; refused without --dry-run's
                              opposite confirmation — see below)
     --dry-run             : build everything, print what WOULD be uploaded,
@@ -842,16 +845,33 @@ def main(argv=None):
             print("== step 7: upload (DRY-RUN — nothing sent)")
         else:
             print("== step 7: upload to archive.org")
-        for fname, key in (("trending.json", aw.TARGET_TRENDING),
-                           ("similar-books.json", aw.TARGET_SIMILAR)):
-            path = os.path.join(args.write_out, fname)
-            if not os.path.exists(path):
-                print(f"  SKIP {fname}: not built in this run "
-                      f"(re-run with --build-model / --trending-from)")
-                continue
-            with open(path, "rb") as f:
+        # trending.json: unchanged, plain JSON.
+        t_path = os.path.join(args.write_out, "trending.json")
+        if not os.path.exists(t_path):
+            print("  SKIP trending.json: not built in this run "
+                  "(re-run with --trending-from / --trending)")
+        else:
+            with open(t_path, "rb") as f:
                 body = f.read()
-            aw.upload_file(key, body, dry_run=args.dry_run)
+            aw.upload_file(aw.TARGET_TRENDING, body, dry_run=args.dry_run)
+        # similar-books: gzip the top-10 index and upload ONLY the .gz
+        # (decision 2026-12-09 — see archive_writer.TARGET_SIMILAR_GZ).
+        # The plain 67 MB file is NOT uploaded anymore. The .gz is also
+        # written next to the plain file in --write-out so the Actions
+        # run artifact carries it.
+        s_path = os.path.join(args.write_out, "similar-books.json")
+        if not os.path.exists(s_path):
+            print("  SKIP similar-books.json.gz: not built in this run "
+                  "(re-run with --build-model)")
+        else:
+            gz, plain_md5, gz_md5 = aw.gzip_similar_file(s_path)
+            gz_path = os.path.join(args.write_out, "similar-books.json.gz")
+            with open(gz_path, "wb") as f:
+                f.write(gz)
+            print(f"  similar-books.json.gz: {len(gz)} B "
+                  f"(plain {plain_md5} -> gz {gz_md5}) -> {gz_path}")
+            aw.upload_file(aw.TARGET_SIMILAR_GZ, gz, dry_run=args.dry_run,
+                           content_type="application/gzip")
         if not args.dry_run:
             print("  (verify after propagation with "
                   "archive_writer.verify_public)")

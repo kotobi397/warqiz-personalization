@@ -3,7 +3,9 @@
 
 Target item: kotobi-xyz-data (permanent storage). Target paths:
     personalization/trending.json
-    personalization/similar-books.json
+    personalization/similar-books.json.gz   (gzipped top-10 index; the
+    plain 67 MB similar-books.json is NO LONGER uploaded — decision
+    2026-12-09, see TARGET_SIMILAR_GZ below)
 
 Auth: archive.org S3 LOW auth, same pattern as
 ~/workspace/work/delete-gmail-test-books-20261208/refresh-gmail-catalog.py:
@@ -17,7 +19,7 @@ Credentials come ONLY from environment variables:
 Never hardcoded, never printed, never logged, never written to a file.
 
 PRIVACY: only AGGREGATE files are ever uploaded here (trending.json and
-similar-books.json). Per-user recommendation files must NEVER be written
+similar-books.json.gz). Per-user recommendation files must NEVER be written
 to public archive.org — per-user picks are computed in memory in the
 GitHub Actions run and sent via FCM; the on-device app assembles its own
 top-N from the user's local history + the public similar-books index.
@@ -63,7 +65,23 @@ TIMEOUT = 120
 RETRIES = 4
 
 TARGET_TRENDING = "personalization/trending.json"
-TARGET_SIMILAR = "personalization/similar-books.json"
+# Gzipped top-10 similar-books index — the ONLY similar-books form ever
+# uploaded (decision 2026-12-09). The Warqiz app
+# (lib/services/similar_books_store.dart) reads
+# personalization/similar-books.json.gz first and gunzips it in an
+# isolate; the plain 67,405,800 B file is NOT uploaded anymore because:
+#  - the app's own size decision caps a one-time phone download at
+#    15 MB; the .gz is 11,923,630 B (gzip -9, mtime=0, deterministic),
+#    the plain file is 67,405,800 B;
+#  - the .gz decompresses to byte-identical content (round-trip verified
+#    in gzip_similar_file() before upload), so the plain file adds no data;
+#  - keeping the plain file would let the app's fallback path download
+#    67 MB on a transient .gz 404 (archive.org overwrite reads lag).
+# The app does fall back to plain .json when the .gz 404s — that fallback
+# now serves the STALE plain file uploaded by the 2026-12-09 run #2 until
+# it is deleted from the item via the archive.org web UI (owner step, not
+# this job); the next real run must NOT re-upload it.
+TARGET_SIMILAR_GZ = "personalization/similar-books.json.gz"
 TARGET_EVENTS_DIR = "personalization/events"
 
 
@@ -77,14 +95,40 @@ def md5(b):
     return hashlib.md5(b).hexdigest()
 
 
-def build_put_request(remote_key, body, access, secret):
+def gzip_bytes(data, level=9):
+    """gzip `data` (bytes) with a FIXED mtime=0 header: identical input
+    produces identical .gz bytes (stable MD5 across runs)."""
+    import gzip
+    return gzip.compress(data, compresslevel=level, mtime=0)
+
+
+def gzip_similar_file(path):
+    """Read the local top-10 similar-books.json, gzip it (level 9,
+    mtime=0), and VERIFY the round-trip before returning the bytes:
+    gunzip(.gz) must equal the original bytes exactly. Raises
+    AssertionError on mismatch — a corrupt .gz must never be uploaded.
+    Returns (gz_bytes, plain_md5, gz_md5)."""
+    import gzip
+    with open(path, "rb") as f:
+        plain = f.read()
+    gz = gzip_bytes(plain)
+    if gzip.decompress(gz) != plain:
+        raise AssertionError(
+            f"gzip round-trip FAILED for {path} — refusing to upload")
+    print(f"  gzip {path}: {len(plain)} B -> {len(gz)} B "
+          f"(plain md5 {md5(plain)}, gz md5 {md5(gz)})")
+    return gz, md5(plain), md5(gz)
+
+
+def build_put_request(remote_key, body, access, secret,
+                      content_type="application/json"):
     """Build (do NOT send) the signed S3 PUT request for a file.
     Returns a urllib Request object. The caller decides whether to send it
     (upload_file) or just inspect it (dry-run)."""
     url = f"{S3}/{ITEM}/{remote_key}"
     headers = {
         "Authorization": f"LOW {access}:{secret}",
-        "Content-Type": "application/json",
+        "Content-Type": content_type,
         "x-archive-keep-old-version": "1",
     }
     return urllib.request.Request(url, data=body, headers=headers,
@@ -110,7 +154,8 @@ def describe_request(req, body):
     }
 
 
-def upload_file(remote_key, body, access=None, secret=None, dry_run=False):
+def upload_file(remote_key, body, access=None, secret=None, dry_run=False,
+                content_type="application/json"):
     """Upload `body` (bytes) to item kotobi-xyz-data at `remote_key`.
 
     dry_run=True: build the request, print its target URL + size + MD5,
@@ -121,7 +166,8 @@ def upload_file(remote_key, body, access=None, secret=None, dry_run=False):
     """
     if dry_run:
         req = build_put_request(remote_key, body, "DRY-RUN-ACCESS",
-                                "DRY-RUN-SECRET")
+                                "DRY-RUN-SECRET",
+                                content_type=content_type)
         desc = describe_request(req, body)
         print(f"DRY-RUN {remote_key}:")
         for k, v in desc.items():
@@ -135,7 +181,8 @@ def upload_file(remote_key, body, access=None, secret=None, dry_run=False):
               "ARCHIVE_S3_SECRET_KEY in env (one-time use, never paste "
               "them in chat).", file=sys.stderr)
         sys.exit(2)
-    req = build_put_request(remote_key, body, access, secret)
+    req = build_put_request(remote_key, body, access, secret,
+                            content_type=content_type)
     last = (0, "retries exhausted")
     for attempt in range(1, RETRIES + 1):
         try:
@@ -312,10 +359,21 @@ def main(argv=None):
               "or use run_daily.py --upload (needs S3 keys in env).")
         return 2
     # Dry-run both target files with small placeholder bodies.
-    for key in (TARGET_TRENDING, TARGET_SIMILAR):
-        body = json.dumps(
-            {"dry_run": True, "target": key}, ensure_ascii=False).encode("utf-8")
-        upload_file(key, body, dry_run=True)
+    # The similar-books target is the GZIPPED form: the placeholder is
+    # gzipped first so the described PUT matches the real one
+    # (application/gzip, .gz key, ~12 MB from a ~67 MB plain file).
+    trending_body = json.dumps(
+        {"dry_run": True, "target": TARGET_TRENDING},
+        ensure_ascii=False).encode("utf-8")
+    upload_file(TARGET_TRENDING, trending_body, dry_run=True)
+    similar_body = json.dumps(
+        {"dry_run": True, "target": TARGET_SIMILAR_GZ},
+        ensure_ascii=False).encode("utf-8")
+    similar_gz = gzip_bytes(similar_body)
+    upload_file(TARGET_SIMILAR_GZ, similar_gz, dry_run=True,
+                content_type="application/gzip")
+    print(f"  (placeholder plain {len(similar_body)} B -> gz "
+          f"{len(similar_gz)} B; the real file is ~67 MB -> ~12 MB gz)")
     # Dry-run the encrypted events flush with 3 synthetic rows and a
     # RANDOM in-memory test key (never the real key — none is needed here).
     test_key = os.urandom(32)
@@ -334,7 +392,7 @@ def main(argv=None):
     print(f"  -> {remote_key} ({n} rows, blob md5={blob_md5}); nothing sent.")
     print(f"\nTargets (item {ITEM}):")
     print(f"  https://archive.org/download/{ITEM}/{TARGET_TRENDING}")
-    print(f"  https://archive.org/download/{ITEM}/{TARGET_SIMILAR}")
+    print(f"  https://archive.org/download/{ITEM}/{TARGET_SIMILAR_GZ}")
     print(f"  https://archive.org/download/{ITEM}/{remote_key}")
     return 0
 
