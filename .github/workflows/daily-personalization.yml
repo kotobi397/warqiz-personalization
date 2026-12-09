@@ -1,0 +1,106 @@
+name: Daily personalization
+
+# Free daily AI personalization job for Warqiz / kotobi.xyz.
+# Runs on GitHub Actions (public repo = unlimited free minutes, no paid service).
+# It calls the job code in job/run_daily.py (built in parallel), which:
+#   1. downloads the book catalog from archive.org (S3 API),
+#   2. builds the recommendation model from reading events,
+#   3. computes trending books,
+#   4. generates one recommendation per eligible user,
+#   5. sends it via the deployed Supabase Edge Function send-fcm-push (FCM).
+# NO secrets are ever stored in this repo. All credentials come from
+# GitHub Actions secrets (repo Settings -> Secrets and variables -> Actions).
+
+on:
+  schedule:
+    # 08:30 UTC every day = 09:30 Africa/Casablanca (UTC+1).
+    # Why not 03:00 UTC: 03:00 UTC is 04:00 in Casablanca, which falls inside
+    # the notification quiet hours (23:00-08:00 Africa/Casablanca, see
+    # NOTIFICATION_POLICY.md), so a 03:00 run could never send anything.
+    # 09:30 local is after quiet hours, users are awake, and it is still
+    # before midday peak traffic on kotobi.xyz.
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: compute recommendations but send NO notification'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-personalization
+  cancel-in-progress: false
+
+jobs:
+  personalize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      ARCHIVE_S3_ACCESS_KEY: ${{ secrets.ARCHIVE_S3_ACCESS_KEY }}
+      ARCHIVE_S3_SECRET_KEY: ${{ secrets.ARCHIVE_S3_SECRET_KEY }}
+      # Events source (owner decision 2026-12-09): Neon is the fast write
+      # buffer for user events; archive.org is the permanent store.
+      # Direct Postgres connection string (pooled) — see SECRETS.md for why
+      # direct psycopg, not the Neon HTTP SQL API. Supabase service_role is
+      # STILL needed: fcm_tokens lives in Supabase.
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      # Events encryption key (AES-256-GCM, 32 random bytes base64).
+      # Owner-generated; the same value must also be a Cloudflare Dashboard
+      # secret for future Worker decryption. See job/ENCRYPTION_SPEC.md.
+      PERSONALIZATION_EVENTS_KEY: ${{ secrets.PERSONALIZATION_EVENTS_KEY }}
+      # Public function URL (not a secret value); override via secret if it moves.
+      FCM_FUNCTION_URL: ${{ secrets.FCM_FUNCTION_URL || 'https://gqkxdyuswwdxcphbzomu.supabase.co/functions/v1/send-fcm-push' }}
+      # Shared secret for send-fcm-push (2026-12-09): the deployed function
+      # rejects every call without header X-FCM-Secret == FCM_SHARED_SECRET.
+      # job/run_daily.py sends it from this env var only. The value must be
+      # THE SAME secret stored as the Supabase Edge Function secret and as
+      # the Cloudflare Pages production env var FCM_SHARED_SECRET.
+      FCM_SHARED_SECRET: ${{ secrets.FCM_SHARED_SECRET }}
+      DISABLE_NOTIFICATIONS: 'false'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f job/requirements.txt ]; then pip install -r job/requirements.txt; fi
+
+      - name: Guard - job entry point must exist
+        run: |
+          if [ ! -f job/run_daily.py ]; then
+            echo "::error::job/run_daily.py is missing. The job code has not landed in this repo yet - nothing to run."
+            exit 1
+          fi
+
+      - name: Run daily personalization
+        run: |
+          cd job
+          # Manual runs default to --dry-run (see workflow_dispatch input).
+          # Scheduled runs send for real, subject to NOTIFICATION_POLICY.md
+          # (1/user/day, token + recent activity, quiet hours, kill-switch).
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then DRY_RUN_FLAG="--dry-run"; fi
+          python3 run_daily.py --download-catalog --build-model --trending --recommend --notify $DRY_RUN_FLAG
+
+      - name: Upload run outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: personalization-outputs-${{ github.run_id }}
+          path: |
+            job/out/
+            job/logs/
+          retention-days: 30
+          if-no-files-found: ignore
