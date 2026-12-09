@@ -1,0 +1,206 @@
+{
+  "header": "TEST DATA ONLY — never upload as real. Synthetic events to prove the trending computation end-to-end. Slugs are invented; no real user data.",
+  "now": "2026-12-09T00:00:00Z",
+  "events": [
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "like",
+      "created_at": "2026-12-07T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "like",
+      "created_at": "2026-12-07T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-alpha",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-12-06T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-12-06T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-12-06T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-12-06T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-12-06T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-beta",
+      "event_type": "view",
+      "created_at": "2026-11-27T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "view",
+      "created_at": "2026-11-19T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "view",
+      "created_at": "2026-11-19T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "view",
+      "created_at": "2026-11-19T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "like",
+      "created_at": "2026-11-14T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "like",
+      "created_at": "2026-11-14T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-gamma",
+      "event_type": "like",
+      "created_at": "2026-11-14T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-delta",
+      "event_type": "view",
+      "created_at": "2026-10-25T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-epsilon",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    },
+    {
+      "book_slug": "test-book-epsilon",
+      "event_type": "view",
+      "created_at": "2026-11-29T00:00:00Z"
+    }
+  ]
+}
