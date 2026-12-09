@@ -21,6 +21,22 @@ Pipeline:
                              (1/user/day via the Neon send log, token +
                              30-day history, quiet hours 23:00-08:00
                              Africa/Casablanca, kill-switch)
+    6e. --app-update: one FCM push per user on an OLDER Warqiz build when
+                             a new version is live. archive.org metadata
+                             (item warqiz-app-releases) is the source of
+                             truth; the site /api/mobile/app-version
+                             endpoint must agree, else the run aborts and
+                             sends nothing. Exactly once per
+                             (user_id, version_code, channel='app_update')
+                             via the Neon app_update_send_log — separate
+                             from the personalized 1/day budget. Quiet
+                             hours 23:00-08:00 Africa/Casablanca and the
+                             DISABLE_NOTIFICATIONS kill-switch apply;
+                             --dry-run sends nothing. Triggered MANUALLY
+                             (workflow_dispatch) right after the new APK
+                             is verified live on archive.org — never on a
+                             schedule. Test-only overrides --target-version
+                             and --token-fixture REQUIRE --dry-run.
     6. --upload            : PUT trending.json + similar-books.json.gz
                              (gzipped top-10 index; the plain 67 MB
                              similar-books.json is NOT uploaded anymore —
@@ -90,6 +106,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import pickle
+import re
 import sys
 import time
 
@@ -568,6 +585,435 @@ def run_notify(args, books_by_slug, model, events, recommendations):
     return summary
 
 
+# ---------------------------------------------------------------------------
+# --app-update (Warqiz +25 update notification, built 2026-12-09)
+# ---------------------------------------------------------------------------
+# One FCM push per user on an OLDER build when a new Warqiz version is
+# live. Mechanism (Option D — see
+# ~/workspace/work/update-notification-20261209/SERVER.md):
+# the GitHub job already holds SUPABASE_SERVICE_ROLE_KEY, so it can
+# enumerate fcm_tokens server-side, and the live re-probe (2026-12-09
+# 23:05 UTC) proved send-fcm-push enforces the X-FCM-Secret header
+# (401 {"error":"unauthorized"} without it). No new Edge Function, no
+# new secret, no new deploy is needed for the sender.
+#
+# Rules (all fail closed — a run that cannot prove a rule holds for a
+# user skips that user; a run that cannot prove the release state
+# aborts and sends nothing):
+#   * Source of truth: archive.org metadata for item
+#     warqiz-app-releases (highest warqiz-<name>-<code>.apk).
+#     The site endpoint /api/mobile/app-version must agree on BOTH
+#     versionName and versionCode; disagreement (or an unreadable
+#     endpoint) aborts the run with exit code 3, zero sends.
+#   * Targeting: active tokens only; parse the installed build code
+#     from user_agent "warqiz-android/<version>+<build>". Unknown /
+#     missing / malformed user_agent = SKIP ("unknown_version") —
+#     never guess, never spam a user whose build is unknown.
+#     One targeted send_fcm_push call per user_id (never
+#     send_to_all — that would also hit web tokens).
+#   * Idempotency: Neon table public.app_update_send_log, key
+#     (user_id, version_code, channel='app_update'), checked BEFORE
+#     sending, inserted only after a send with sent >= 1. This log
+#     is SEPARATE from personalization_send_log: an update notice
+#     neither consumes nor is suppressed by the personalized 1/day
+#     budget. If the Neon log is unavailable and this is a real
+#     (non-dry-run) run, the run aborts — exactly-once-per-version
+#     is the core guarantee and must not be guessed at.
+#   * Quiet hours 23:00-08:00 Africa/Casablanca: drop, don't queue.
+#   * Kill-switch: DISABLE_NOTIFICATIONS=true (shared with the
+#     personalized channel — one switch pauses all pushes).
+#   * Copy (Fusha): the +24 build has NO update-tap handler
+#     (push_service.dart handleMessageData only handles /book/<slug>;
+#     a /app/update tap is a no-op), so the body must NOT say
+#     "tap the notification" — it directs the user to Settings →
+#     «التحقق من وجود تحديث». target_url "/app/update" is still
+#     sent so a future build with the handler deep-links correctly.
+#   * Trigger: MANUAL only (workflow_dispatch), run right after the
+#     new APK is verified live on archive.org. Never scheduled.
+#   * Test-only overrides --target-version / --token-fixture REQUIRE
+#     --dry-run (enforced below); they can never send for real.
+
+APP_UPDATE_CHANNEL = "app_update"
+APP_UPDATE_LOG_TABLE = "public.app_update_send_log"
+APP_UPDATE_TARGET_URL = "/app/update"
+APP_UPDATE_ARCHIVE_METADATA_URL = (
+    "https://archive.org/metadata/warqiz-app-releases")
+APP_UPDATE_ENDPOINT_URL = "https://kotobi.xyz/api/mobile/app-version"
+APP_UPDATE_TITLE = "تحديث جديد لتطبيق ورقيز"
+
+
+def parse_app_version_string(s):
+    """Parse "1.7.3+25" -> ("1.7.3", 25). Returns (None, None) on bad
+    input — never raise on operator input."""
+    if not s or not isinstance(s, str):
+        return None, None
+    m = re.match(r"^\s*(\d+\.\d+\.\d+)\+(\d+)\s*$", s.strip())
+    if not m:
+        return None, None
+    return m.group(1), int(m.group(2))
+
+
+def parse_warqiz_build(user_agent):
+    """Installed build code from a token row's user_agent, e.g.
+    "warqiz-android/1.7.3+24" -> 24. Returns None for missing /
+    malformed agents (caller treats None as SKIP, never as 0)."""
+    if not user_agent or not isinstance(user_agent, str):
+        return None
+    m = re.search(r"warqiz-android/[0-9][0-9.]*\+(\d+)",
+                  user_agent.strip())
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def _get_json_with_retry(url, headers, attempts=3):
+    """GET + json.loads with a short retry: the site endpoint sits
+    behind Cloudflare and a plain urllib read occasionally dies with
+    IncompleteRead mid-body (seen live 2026-12-09). A transient read
+    failure must not, by itself, abort a release run — retry first,
+    fail only if all attempts fail."""
+    import urllib.request
+    import urllib.error
+    last = None
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(
+                    urllib.request.Request(url, method="GET",
+                                           headers=headers),
+                    timeout=30) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(2)
+    raise last
+
+
+def fetch_latest_app_version():
+    """Latest live Warqiz version from BOTH sources.
+    Returns (version_name, code, agrees, note). agrees is True only
+    when archive.org metadata AND the site endpoint report the same
+    versionName + versionCode. Any fetch/parse failure -> agrees
+    False (caller aborts, sends nothing)."""
+    import re as _re
+    arch_name, arch_code, arch_note = None, None, ""
+    # A plain urllib User-Agent gets a 403 from the site's Cloudflare
+    # front (seen live 2026-12-09); identify the job honestly.
+    _headers = {"User-Agent": "warqiz-personalization-job/1.0 "
+                              "(+https://kotobi.xyz)"}
+    try:
+        meta = _get_json_with_retry(APP_UPDATE_ARCHIVE_METADATA_URL,
+                                    _headers)
+        best = None
+        for f in meta.get("files", []) or []:
+            m = _re.match(r"^warqiz-(\d+\.\d+\.\d+)-(\d+)\.apk$",
+                          f.get("name") or "")
+            if m and (best is None or int(m.group(2)) > best[1]):
+                best = (m.group(1), int(m.group(2)))
+        if best is None:
+            arch_note = "archive.org metadata has no warqiz-*.apk file"
+        else:
+            arch_name, arch_code = best
+            arch_note = (f"archive.org latest warqiz-{arch_name}-"
+                         f"{arch_code}.apk")
+    except Exception as e:
+        arch_note = f"archive.org metadata fetch failed: {e}"
+    ep_name, ep_code, ep_note = None, None, ""
+    try:
+        data = _get_json_with_retry(APP_UPDATE_ENDPOINT_URL, _headers)
+        if not data.get("ok"):
+            ep_note = f"endpoint returned ok={data.get('ok')!r}"
+        else:
+            ep_name, ep_code = (str(data.get("versionName")),
+                                int(data.get("versionCode")))
+            ep_note = f"endpoint reports {ep_name}+{ep_code}"
+    except Exception as e:
+        ep_note = f"endpoint fetch failed: {e}"
+    note = f"{arch_note}; {ep_note}"
+    if arch_code is None or ep_code is None:
+        return arch_name, arch_code, False, note
+    if arch_name != ep_name or arch_code != ep_code:
+        return arch_name, arch_code, False, note + " — DISAGREE"
+    return arch_name, arch_code, True, note
+
+
+def fetch_app_token_users():
+    """{user_id: installed_build_or_None} for every user with >=1
+    active FCM token (Supabase REST, service_role — the only key
+    that can read other users' rows). A user with several tokens /
+    devices maps to their LOWEST parsed build (if any token proves
+    an older build, the user is still on it somewhere); tokens with
+    an unparseable agent contribute None, not a build. Returns
+    (mapping, note)."""
+    url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not url or not key:
+        return {}, ("Supabase service-role not configured "
+                    "(SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY unset) — "
+                    "no token check possible, no sends.")
+    import urllib.request
+    import urllib.error
+    per_user = {}
+    rows_seen = 0
+    limit = 1000
+    offset = 0
+    try:
+        while True:
+            req_url = (f"{url}/rest/v1/fcm_tokens"
+                       f"?select=user_id,user_agent"
+                       f"&is_active=eq.true&limit={limit}&offset={offset}")
+            req = urllib.request.Request(req_url, method="GET", headers={
+                "apikey": key, "Authorization": f"Bearer {key}",
+                "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rows = json.loads(r.read().decode())
+            rows_seen += len(rows)
+            for row in rows:
+                uid = str(row.get("user_id") or "")
+                if not uid:
+                    continue
+                build = parse_warqiz_build(row.get("user_agent"))
+                if uid not in per_user:
+                    per_user[uid] = build
+                elif build is not None and (per_user[uid] is None
+                                            or build < per_user[uid]):
+                    per_user[uid] = build
+            if len(rows) < limit:
+                break
+            offset += limit
+        return per_user, (f"{len(per_user)} users / {rows_seen} active "
+                          f"token rows")
+    except Exception as e:
+        return {}, f"token fetch failed: {e} — no sends."
+
+
+def app_update_log_conn():
+    """Open a Neon connection for the per-version send log, creating
+    the table if needed. Returns (conn, note) — conn is None when the
+    log is unavailable; the caller then ABORTS a real run (fail
+    closed) and only dry-runs with in-run dedup."""
+    url = os.environ.get("NEON_DATABASE_URL", "")
+    if not url:
+        return None, "NEON_DATABASE_URL unset — cross-run dedup unavailable"
+    try:
+        import psycopg2
+    except ImportError:
+        return None, "psycopg2 not installed — cross-run dedup unavailable"
+    try:
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute(
+            f"CREATE TABLE IF NOT EXISTS {APP_UPDATE_LOG_TABLE} ("
+            "user_id uuid NOT NULL, "
+            "version_code int NOT NULL, "
+            "channel text NOT NULL DEFAULT 'app_update', "
+            "sent_at timestamptz NOT NULL DEFAULT now(), "
+            "PRIMARY KEY (user_id, version_code, channel))")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS app_update_send_log_version_idx "
+            f"ON {APP_UPDATE_LOG_TABLE} (version_code)")
+        conn.commit()
+        return conn, "app-update send log ready"
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None, f"app-update send-log setup failed: {e}"
+
+
+def run_app_update(args):
+    """--app-update: notify users on older builds about a new live
+    version. Returns an exit code (0 = done, 3 = aborted, sent
+    nothing). Writes job/logs/app-update-<Casablanca-date>-<code>.json
+    (policy §8 shape: considered / eligible / skipped with reasons /
+    sends with send-fcm-push responses)."""
+    import re as _re
+    today = casablanca_now().date()
+    log_dir = os.path.join(HERE, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    summary = {"channel": APP_UPDATE_CHANNEL, "date": today.isoformat(),
+               "latest_version": None, "latest_code": None,
+               "version_sources_agree": None, "version_note": "",
+               "considered": 0, "eligible": 0, "sent": 0, "failed": 0,
+               "would_send": 0, "skipped": {}, "sends": [],
+               "kill_switch": False, "quiet_hours": False,
+               "dry_run": bool(args.dry_run), "aborted": None}
+
+    def skip(reason):
+        summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
+
+    def finish(code):
+        code_str = summary["latest_code"]
+        tag = f"-{code_str}" if code_str is not None else ""
+        log_path = os.path.join(
+            log_dir, f"app-update-{today.isoformat()}{tag}.json")
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+        print(f"== app-update: considered={summary['considered']} "
+              f"eligible={summary['eligible']} sent={summary['sent']} "
+              f"failed={summary['failed']} "
+              f"would_send={summary['would_send']} "
+              f"skipped={summary['skipped']} "
+              f"aborted={summary['aborted']} -> {log_path}")
+        return code
+
+    # Test-only overrides can never send for real.
+    if (getattr(args, "target_version", None)
+            or getattr(args, "token_fixture", None)) and not args.dry_run:
+        summary["aborted"] = ("--target-version / --token-fixture are "
+                              "test-only and require --dry-run")
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(2)
+
+    if os.environ.get("DISABLE_NOTIFICATIONS", "").lower() == "true":
+        summary["kill_switch"] = True
+        summary["aborted"] = "kill-switch DISABLE_NOTIFICATIONS=true"
+        print("  kill-switch DISABLE_NOTIFICATIONS=true — sending nothing")
+        return finish(0)
+    if in_quiet_hours():
+        summary["quiet_hours"] = True
+        summary["aborted"] = ("quiet hours in Casablanca "
+                              f"({casablanca_now().strftime('%H:%M')}) — "
+                              "dropped, not queued; re-run after 08:00")
+        print(f"  quiet hours in Casablanca "
+              f"({casablanca_now().strftime('%H:%M')}) — sending nothing")
+        return finish(0)
+
+    # Latest live version: archive.org is the source of truth, the
+    # site endpoint must agree — unless a test override is given
+    # (dry-run only, enforced above).
+    override = getattr(args, "target_version", None)
+    if override:
+        name, code = parse_app_version_string(override)
+        if code is None:
+            summary["aborted"] = (f"bad --target-version {override!r} "
+                                  "(want NAME+CODE, e.g. 1.7.3+25)")
+            print(f"  ABORT: {summary['aborted']}")
+            return finish(2)
+        summary["latest_version"], summary["latest_code"] = name, code
+        summary["version_sources_agree"] = None
+        summary["version_note"] = (f"test override {name}+{code} "
+                                   "(live sources not consulted)")
+        print(f"  latest (test override): {name}+{code}")
+    else:
+        name, code, agrees, note = fetch_latest_app_version()
+        summary["latest_version"], summary["latest_code"] = name, code
+        summary["version_sources_agree"] = agrees
+        summary["version_note"] = note
+        print(f"  latest: {note}")
+        if not agrees:
+            summary["aborted"] = ("version sources disagree or "
+                                  "unreadable — release state unverified, "
+                                  "sending nothing")
+            print(f"  ABORT: {summary['aborted']}")
+            return finish(3)
+
+    # Recipients: live service-role token read, or a test fixture.
+    fixture = getattr(args, "token_fixture", None)
+    if fixture:
+        try:
+            with open(fixture, encoding="utf-8") as f:
+                rows = json.load(f)
+            per_user = {}
+            for row in rows:
+                uid = str(row.get("user_id") or "")
+                if not uid:
+                    continue
+                build = parse_warqiz_build(row.get("user_agent"))
+                if uid not in per_user:
+                    per_user[uid] = build
+                elif build is not None and (per_user[uid] is None
+                                            or build < per_user[uid]):
+                    per_user[uid] = build
+            token_note = (f"fixture {fixture}: {len(per_user)} users")
+        except Exception as e:
+            summary["aborted"] = f"token fixture unreadable: {e}"
+            print(f"  ABORT: {summary['aborted']}")
+            return finish(2)
+    else:
+        per_user, token_note = fetch_app_token_users()
+    print(f"  tokens: {token_note}")
+    if not per_user and not fixture:
+        summary["aborted"] = "no active-token users found — sending nothing"
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(0)
+
+    # Idempotency log (checked BEFORE any send). A real run without
+    # the log aborts — exactly-once-per-version must not be guessed.
+    conn, log_note = (None, "fixture/dry-run: log not opened")
+    if not fixture:
+        conn, log_note = app_update_log_conn()
+    print(f"  send log: {log_note}")
+    already = set()
+    if conn is not None:
+        cur = conn.cursor()
+        cur.execute(f"SELECT user_id FROM {APP_UPDATE_LOG_TABLE} "
+                    "WHERE version_code = %s AND channel = %s",
+                    (summary["latest_code"], APP_UPDATE_CHANNEL))
+        already = {str(r[0]) for r in cur.fetchall()}
+        print(f"  already notified for +{summary['latest_code']}: "
+              f"{len(already)} users")
+    elif not args.dry_run:
+        summary["aborted"] = ("app-update send log unavailable — "
+                              "refusing to send without idempotency "
+                              "(see log note above)")
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(3)
+
+    title = APP_UPDATE_TITLE
+    body = (f"الإصدار {summary['latest_version']}"
+            f"+{summary['latest_code']} متاح الآن. افتح الإعدادات ثم "
+            f"اضغط «التحقق من وجود تحديث» لتثبيته.")
+    can_send = not args.dry_run
+    summary["considered"] = len(per_user)
+    for uid in sorted(per_user):
+        installed = per_user[uid]
+        if installed is None:
+            skip("unknown_version")
+            continue
+        if installed >= summary["latest_code"]:
+            skip("up_to_date")
+            continue
+        if uid in already:
+            skip("already_notified")
+            continue
+        summary["eligible"] += 1
+        entry = {"user_id": uid,
+                 "installed_build": installed,
+                 "latest_code": summary["latest_code"],
+                 "title": title, "body": body,
+                 "target_url": APP_UPDATE_TARGET_URL}
+        if not can_send:
+            summary["would_send"] += 1
+            summary["sends"].append({**entry, "mode": "would-send"})
+            continue
+        ok, status, data = send_fcm_push(uid, title, body,
+                                         APP_UPDATE_TARGET_URL, "app_update")
+        entry = {**entry, "ok": ok, "status": status, "response": data}
+        summary["sends"].append(entry)
+        if ok and isinstance(data, dict) and data.get("sent", 0) >= 1:
+            summary["sent"] += 1
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(
+                    f"INSERT INTO {APP_UPDATE_LOG_TABLE} "
+                    "(user_id, version_code, channel) "
+                    "VALUES (%s, %s, %s) "
+                    "ON CONFLICT (user_id, version_code, channel) "
+                    "DO NOTHING",
+                    (uid, summary["latest_code"], APP_UPDATE_CHANNEL))
+                conn.commit()
+        else:
+            summary["failed"] += 1
+    if conn is not None:
+        conn.close()
+    return finish(0)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -583,6 +1029,18 @@ def main(argv=None):
     ap.add_argument("--notify", action="store_true",
                     help="send one personalized push per eligible user "
                     "(NOTIFICATION_POLICY.md)")
+    ap.add_argument("--app-update", action="store_true",
+                    help="notify users on older Warqiz builds about the "
+                    "new live version (exactly once per user per "
+                    "version; manual release trigger only)")
+    ap.add_argument("--target-version", metavar="NAME+CODE",
+                    help="test-only override for the latest version "
+                    "(e.g. 1.7.3+25); REQUIRES --dry-run, skips the "
+                    "live archive.org/endpoint agreement check")
+    ap.add_argument("--token-fixture", metavar="FILE",
+                    help="test-only JSON list of {user_id, user_agent} "
+                    "token rows instead of the live service-role read; "
+                    "REQUIRES --dry-run")
     ap.add_argument("--recommend-for", metavar="SLUGS",
                     help="comma-separated book slugs = a test user history")
     ap.add_argument("--write-out", metavar="DIR", default=DEFAULT_OUT)
@@ -769,6 +1227,13 @@ def main(argv=None):
                     model = cm.build_model(books)
         events, _note = fetch_events_from_neon()
         run_notify(args, books_by_slug, model, events, recommendations)
+
+    if args.app_update:
+        print("== step 6e: app-update notification "
+              "(users on older builds, new live version)")
+        rc = run_app_update(args)
+        if rc:
+            return rc
 
     if args.encrypt_events_from:
         if not args.flush_day:
