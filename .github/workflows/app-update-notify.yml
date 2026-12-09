@@ -1,0 +1,102 @@
+name: App-update notification
+
+# Manual Warqiz app-update push (job/run_daily.py --app-update).
+# Triggered by hand, right after a new APK is verified live on
+# archive.org — NEVER on a schedule. One targeted FCM push per user
+# on an older build, exactly once per (user, version_code), via the
+# deployed send-fcm-push function (X-FCM-Secret header).
+#
+# Safety, in order:
+#   1. dry_run defaults to TRUE — a dispatch with no inputs sends
+#      nothing; it only logs what WOULD be sent.
+#   2. The job itself aborts (sends zero) on quiet hours 23:00-08:00
+#      Africa/Casablanca, on DISABLE_NOTIFICATIONS=true, on any
+#      disagreement between archive.org metadata and the site
+#      /api/mobile/app-version endpoint, and on an unavailable
+#      idempotency log for a real run.
+#   3. target_version is test-only: the job refuses it unless the
+#      run is also --dry-run, so a real send can only ever name the
+#      version that is live on archive.org.
+#   4. Concurrency group: two dispatches can never overlap (the
+#      exactly-once log is also guarded by ON CONFLICT DO NOTHING).
+# NO secrets are ever stored in this repo. All credentials come from
+# GitHub Actions secrets (repo Settings -> Secrets and variables ->
+# Actions). No secret values are printed in logs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: compute recipients but send NO notification'
+        type: boolean
+        default: true
+      target_version:
+        description: 'Test-only version override, e.g. 1.7.3+25 (dry-run only; leave empty for the live version)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-update-notify
+  cancel-in-progress: false
+
+jobs:
+  notify-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      # Public function URL (not a secret value); override via secret if it moves.
+      FCM_FUNCTION_URL: ${{ secrets.FCM_FUNCTION_URL || 'https://gqkxdyuswwdxcphbzomu.supabase.co/functions/v1/send-fcm-push' }}
+      # Shared secret for send-fcm-push: the deployed function rejects
+      # every call without header X-FCM-Secret == FCM_SHARED_SECRET
+      # (live-verified 2026-12-09: 401 without it).
+      FCM_SHARED_SECRET: ${{ secrets.FCM_SHARED_SECRET }}
+      DISABLE_NOTIFICATIONS: 'false'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f job/requirements.txt ]; then pip install -r job/requirements.txt; fi
+
+      - name: Guard - job entry point must exist
+        run: |
+          if [ ! -f job/run_daily.py ]; then
+            echo "::error::job/run_daily.py is missing. The job code has not landed in this repo yet - nothing to run."
+            exit 1
+          fi
+
+      - name: Notify users on older builds
+        run: |
+          cd job
+          # Manual runs default to --dry-run (see workflow_dispatch input).
+          # A real run sends only after the new APK is verified live on
+          # archive.org AND the site endpoint agrees (the job enforces
+          # both); quiet hours and the kill-switch abort the run.
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then DRY_RUN_FLAG="--dry-run"; fi
+          TARGET_FLAG=""
+          if [ -n "${{ inputs.target_version }}" ]; then TARGET_FLAG="--target-version ${{ inputs.target_version }}"; fi
+          python3 run_daily.py --app-update $DRY_RUN_FLAG $TARGET_FLAG
+
+      - name: Upload run outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-update-outputs-${{ github.run_id }}
+          path: |
+            job/logs/
+          retention-days: 30
+          if-no-files-found: ignore
