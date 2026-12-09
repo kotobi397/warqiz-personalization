@@ -59,17 +59,21 @@ Supabase events (SUPERSEDED — owner decision 2026-12-09):
   live fetch reports the empty state honestly instead of inventing data.
 
 Encrypted events flush (owner decision 2026-12-09, ENCRYPTION_SPEC.md):
-    --encrypt-events-from FILE --flush-day YYYY-MM-DD
-    reads that day's events (Neon snapshot columns id, user_id,
-    book_slug, book_id, event_type, created_at), encrypts the whole
-    JSONL file with AES-256-GCM (events_crypto.py, spec envelope
+    --flush-events [--flush-day YYYY-MM-DD]
+    reads that day's events STRAIGHT FROM NEON (snapshot columns id,
+    user_id, book_slug, book_id, event_type, created_at), encrypts the
+    whole JSONL file with AES-256-GCM (events_crypto.py, spec envelope
     base64(iv).base64(ct||tag), key from env), uploads to
     personalization/events/<day>.jsonl.enc, then (unless --dry-run)
     verifies by public GET (MD5) + decrypt + row count + id-list match.
     Empty day (0 rows): skipped entirely — no file, no delete. Neon rows
-    for that day are deleted ONLY after verification, via
-    --prune-neon-after-verify (gated inside delete_verified_neon_rows —
-    it refuses unverified days).
+    for that day are deleted ONLY after verification, by the DECRYPTED
+    id list. --flush-day defaults to yesterday (Africa/Casablanca).
+    --prune-old-days runs the same chain for every Neon day older than
+    90 days that still holds rows (spec step 8 — verified days only).
+    --encrypt-events-from FILE --flush-day DATE is the older file-based
+    variant of the same chain (manual backfill / tests); it also deletes
+    only after verification, via --prune-neon-after-verify.
 
 Examples:
     python3 run_daily.py --download-catalog --build-model --write-out out
@@ -136,6 +140,138 @@ def fetch_events_from_neon():
         return [], (f"Neon fetch failed: {e} — the events table may not "
                     f"exist yet; real trending is empty. "
                     f"Use --trending-from FILE.")
+
+
+def fetch_day_snapshot_from_neon(day):
+    """Snapshot ONE day's events from Neon (ENCRYPTION_SPEC.md step 1).
+    Date-range predicate exactly as the spec writes it:
+    created_at >= 'YYYY-MM-DD' AND created_at < 'YYYY-MM-DD'::date + 1.
+    Returns (rows, note). Rows are dicts with the spec columns, all ids
+    str()'d (psycopg2 returns UUID objects, which json.dumps cannot
+    serialize — and the verify gate compares string id lists).
+    On missing env/driver/table/connection, returns ([], note) — never
+    raises, never fabricates rows."""
+    url = os.environ.get("NEON_DATABASE_URL", "")
+    table = os.environ.get("NEON_EVENTS_TABLE", "public.user_book_events")
+    if not url:
+        return [], ("Neon not configured (NEON_DATABASE_URL unset) — "
+                    "flush skipped, rows stay in Neon")
+    try:
+        import psycopg2
+    except ImportError:
+        return [], ("psycopg2 not installed — flush skipped (the GitHub "
+                    "Actions run installs psycopg2-binary)")
+    try:
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT id, user_id, book_slug, book_id, event_type, "
+            f"created_at FROM {table} "
+            f"WHERE created_at >= %s AND created_at < %s::date + 1 "
+            f"ORDER BY created_at, id",
+            (day, day))
+        rows = cur.fetchall()
+        conn.close()
+        events = [{"id": str(r[0]),
+                   "user_id": str(r[1]) if r[1] is not None else None,
+                   "book_slug": r[2],
+                   "book_id": str(r[3]) if r[3] is not None else None,
+                   "event_type": r[4],
+                   "created_at": r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5])}
+                  for r in rows]
+        return events, f"{len(events)} rows for {day} in Neon table {table}"
+    except Exception as e:
+        return [], (f"Neon snapshot failed: {e} — flush skipped, rows "
+                    f"stay in Neon")
+
+
+def list_old_event_days(cutoff_days=90):
+    """Distinct event days older than `cutoff_days` that still hold rows
+    in Neon (candidates for the 90-day ceiling, spec step 8).
+    Returns ([days], note)."""
+    url = os.environ.get("NEON_DATABASE_URL", "")
+    table = os.environ.get("NEON_EVENTS_TABLE", "public.user_book_events")
+    if not url:
+        return [], "Neon not configured — prune skipped"
+    try:
+        import psycopg2
+    except ImportError:
+        return [], "psycopg2 not installed — prune skipped"
+    try:
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT DISTINCT DATE(created_at) FROM {table} "
+            f"WHERE created_at < now() - interval '{int(cutoff_days)} days' "
+            f"ORDER BY 1")
+        days = [r[0].isoformat() for r in cur.fetchall()]
+        conn.close()
+        return days, f"{len(days)} day(s) older than {cutoff_days}d with rows"
+    except Exception as e:
+        return [], f"old-days query failed: {e} — prune skipped"
+
+
+def flush_day_from_neon(day, dry_run=False):
+    """Full flush chain for one day, Neon-direct (ENCRYPTION_SPEC.md
+    steps 1-7): snapshot Neon day -> encrypt whole JSONL (AES-256-GCM,
+    spec envelope) -> PUT to personalization/events/<day>.jsonl.enc ->
+    public-GET MD5 verify -> decrypt + row-count + id-list verify ->
+    DELETE verified Neon rows only (by the DECRYPTED id list).
+    Empty day: skipped entirely (no file, no delete). Any failure:
+    rows stay in Neon, nothing is deleted, day is retried next run.
+    In dry-run: encrypts with a random in-memory test key, describes
+    the PUT, sends nothing, deletes nothing.
+    Returns (status, note); status in {'skipped-empty',
+    'skipped-no-neon', 'dry-run', 'verified', 'failed'}."""
+    rows, note = fetch_day_snapshot_from_neon(day)
+    print(f"  flush {day}: {note}")
+    if not rows:
+        if "failed" in note or "not configured" in note or "not installed" in note:
+            return "skipped-no-neon", note
+        print(f"  flush {day}: 0 rows — EMPTY DAY, skipped per spec "
+              f"(no file, no delete)")
+        return "skipped-empty", note
+    flushed = aw.upload_encrypted_events(day, rows, dry_run=dry_run)
+    if flushed is None:
+        return "skipped-empty", "empty day"
+    remote_key, blob_md5, n = flushed
+    expected_ids = sorted(str(r["id"]) for r in rows
+                          if r.get("id") is not None)
+    if not expected_ids:
+        print("  WARNING: Neon rows carry no 'id' — verification will be "
+              "count-only, and count-only is NOT enough to delete.")
+        expected_ids = None
+    if dry_run:
+        print("  dry-run — no verify, no delete (Neon rows kept)")
+        return "dry-run", f"{n} rows, envelope md5 {blob_md5}"
+    verified, _actual, got_ids = aw.verify_events_upload(
+        remote_key, None, blob_md5, n, expected_ids)
+    if not verified:
+        print("  NOT VERIFIED — Neon rows are KEPT. Retry on a later run; "
+              "never prune unverified days.")
+        return "failed", f"verify failed for {day}"
+    if not expected_ids or not got_ids:
+        print("  VERIFIED by count but no id list — NOT deleting (spec "
+              "step 6 requires the id-list match). Neon rows kept.")
+        return "failed", f"no verified id list for {day}"
+    import psycopg2  # installed in the Actions run, not here
+    conn = psycopg2.connect(os.environ["NEON_DATABASE_URL"])
+    try:
+        # Delete by the DECRYPTED (verified) id list.
+        aw.delete_verified_neon_rows(
+            conn, day, got_ids, expected_ids,
+            table=os.environ.get("NEON_EVENTS_TABLE",
+                                 "public.user_book_events"))
+    finally:
+        conn.close()
+    return "verified", f"deleted {n} verified rows for {day}"
+
+
+def default_flush_day():
+    """Yesterday's date in Africa/Casablanca — the last complete day.
+    (The job runs 08:30 UTC = 09:30 Casablanca, so Casablanca-yesterday
+    is also UTC-yesterday; the flush-day label is the Casablanca date.)"""
+    return (casablanca_now() - timedelta(days=1)).date().isoformat()
 
 
 def send_fcm_push(user_id, title, message, target_url="/", type_="personalized"):
@@ -458,12 +594,22 @@ def main(argv=None):
                     help="events JSON file to encrypt + flush for --flush-day")
     ap.add_argument("--flush-day", metavar="YYYY-MM-DD",
                     help="day label for the encrypted events file")
+    ap.add_argument("--flush-events", action="store_true",
+                    help="flush one day's events straight from Neon "
+                    "(snapshot -> encrypt -> PUT -> verify -> delete "
+                    "verified rows only); day is --flush-day or yesterday "
+                    "Casablanca by default")
+    ap.add_argument("--prune-old-days", action="store_true",
+                    help="90-day ceiling (spec step 8): flush+verify+delete "
+                    "each Neon day older than 90 days that still holds "
+                    "rows; unverified days are left alone")
     ap.add_argument("--prune-neon-after-verify", action="store_true",
                     help="after a verified flush, delete that day's Neon "
                     "rows (gated: refuses unverified days)")
     args = ap.parse_args(argv)
 
     t0 = time.time()
+    flush_failed = False  # a failed events flush must not silently pass
     os.makedirs(args.write_out, exist_ok=True)
     books = None
     model = None
@@ -521,19 +667,25 @@ def main(argv=None):
               f"30d: {len(result['window_30d'])} books -> {out_path}")
     elif args.trending or args.build_model or args.download_catalog:
         # No events file: try Neon, honestly report the empty state.
+        # trending.json is ALWAYS written — with 0 real events it is an
+        # honest empty list (never fixture data, never fake counts).
         events, note = fetch_events_from_neon()
         print(f"== trending (live): {note}")
-        if events:
-            if books is None:
-                books, _ = catalog_mod.load_books(args.cache_dir)
-            books_by_slug = {b["slug"]: {"title": b.get("title"),
-                                         "author": b.get("author")}
-                             for b in books if b.get("slug")}
-            result = trending_mod.compute_trending(events, books_by_slug)
-            out_path = os.path.join(args.write_out, "trending.json")
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False, indent=2)
-            print(f"  trending.json written: {out_path}")
+        if books is None:
+            books, _ = catalog_mod.load_books(args.cache_dir)
+        books_by_slug = {b["slug"]: {"title": b.get("title"),
+                                     "author": b.get("author")}
+                         for b in books if b.get("slug")}
+        result = trending_mod.compute_trending(events, books_by_slug)
+        out_path = os.path.join(args.write_out, "trending.json")
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        print(f"  trending.json written: {out_path} "
+              f"({len(events)} input events -> "
+              f"7d: {len(result['window_7d'])} books, "
+              f"30d: {len(result['window_30d'])} books)")
+        if not events:
+            print("  (0 real events — honest empty lists, no fixture data)")
 
     if args.recommend_for:
         print("== step 6: recommendations for test history (in-memory only)")
@@ -642,7 +794,7 @@ def main(argv=None):
         if not args.dry_run:
             print("  verifying by public GET (MD5) + decrypt + row count "
                   "+ id list (allow propagation time on mismatch)...")
-            verified, actual = aw.verify_events_upload(
+            verified, actual, _got_ids = aw.verify_events_upload(
                 remote_key, None, blob_md5, n, expected_ids)
             if not verified:
                 print("  NOT VERIFIED — Neon rows are KEPT. Re-run "
@@ -651,14 +803,39 @@ def main(argv=None):
         if args.prune_neon_after_verify:
             if args.dry_run or verified is None:
                 print("  prune skipped: dry-run / unverified — Neon rows kept")
+            elif not expected_ids or not _got_ids:
+                print("  prune skipped: no verified id list (rows carry no "
+                      "id) — count-only verification is NOT enough to "
+                      "delete; Neon rows kept")
             else:
                 import psycopg2  # installed in the Actions run, not here
                 conn = psycopg2.connect(os.environ["NEON_DATABASE_URL"])
+                # Delete by the DECRYPTED (verified) id list, not the
+                # expected list — the gate is the public file's contents.
                 aw.delete_verified_neon_rows(
-                    conn, args.flush_day, expected_ids, expected_ids,
+                    conn, args.flush_day, _got_ids, expected_ids,
                     table=os.environ.get("NEON_EVENTS_TABLE",
                                          "public.user_book_events"))
                 conn.close()
+
+    if args.flush_events:
+        day = args.flush_day or default_flush_day()
+        print(f"== step 6b: encrypted events flush from Neon for {day}")
+        status, note = flush_day_from_neon(day, dry_run=args.dry_run)
+        print(f"  flush {day}: {status} — {note}")
+        if status == "failed":
+            flush_failed = True
+
+    if args.prune_old_days:
+        print("== step 6b2: 90-day ceiling — flush+verify+delete old "
+              "Neon days (spec step 8)")
+        days, note = list_old_event_days(90)
+        print(f"  {note}")
+        for day in days:
+            status, note2 = flush_day_from_neon(day, dry_run=args.dry_run)
+            print(f"  prune {day}: {status} — {note2}")
+            if status == "failed":
+                flush_failed = True
 
     if args.upload:
         if args.dry_run:
@@ -680,6 +857,10 @@ def main(argv=None):
                   "archive_writer.verify_public)")
 
     print(f"\nDONE in {time.time() - t0:.1f}s")
+    if flush_failed:
+        print("FLUSH FAILED for at least one day — Neon rows kept; retry "
+              "on a later run. (Outputs above were still built/uploaded.)")
+        return 3
     return 0
 
 
