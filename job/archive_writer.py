@@ -211,8 +211,11 @@ def verify_events_upload(remote_key, key, expected_md5, expected_rows,
     6. require decrypted row count == expected_rows AND (when expected_ids
        is given) sorted id list == expected_ids. A count match alone is
        NOT enough — ids must match.
-    Returns (ok, actual_rows). Callers must NOT delete Neon rows unless
-    ok is True. `key` may be None to load from env."""
+    Returns (ok, actual_rows, verified_ids). `verified_ids` is the sorted
+    str id list decrypted from the PUBLIC bytes (None when expected_ids
+    was None or verification failed before decrypt). Callers must NOT
+    delete Neon rows unless ok is True — and must delete by verified_ids,
+    not by the expected list. `key` may be None to load from env."""
     key = key or ec.load_key_from_env()
     url = f"{DL}/{remote_key}"
     req = urllib.request.Request(url, headers={"User-Agent": "kotobi-personalization-job/1.0"})
@@ -222,33 +225,34 @@ def verify_events_upload(remote_key, key, expected_md5, expected_rows,
     except Exception as e:
         print(f"verify {remote_key}: public GET failed: {e} — NOT verified, "
               f"do NOT delete Neon rows")
-        return False, -1
+        return False, -1, None
     got_md5 = md5(blob)
     if got_md5 != expected_md5:
         print(f"verify {remote_key}: public MD5 {got_md5} != uploaded "
               f"{expected_md5} — propagation lag, NOT verified; recheck "
               f"later, do NOT delete Neon rows")
-        return False, -1
+        return False, -1, None
     try:
         plaintext = ec.decrypt_events_payload(blob, key)
     except ValueError as e:
         print(f"verify {remote_key}: decrypt failed ({e}) — NOT verified, "
               f"do NOT delete Neon rows")
-        return False, -1
+        return False, -1, None
     actual = ec.count_jsonl_rows(plaintext)
     if actual != expected_rows:
         print(f"verify {remote_key}: decrypted {actual} rows, expected "
               f"{expected_rows} — MISMATCH, do NOT delete Neon rows")
-        return False, actual
+        return False, actual, None
+    got_ids = None
     if expected_ids is not None:
         got_ids = ec.jsonl_ids(plaintext)
         if got_ids != sorted(str(i) for i in expected_ids):
             print(f"verify {remote_key}: row count matches ({actual}) but "
                   f"ID LIST differs — MISMATCH, do NOT delete Neon rows")
-            return False, actual
+            return False, actual, None
     print(f"verify {remote_key}: MD5 match, decrypted {actual} rows, "
           f"id list match -> VERIFIED")
-    return True, actual
+    return True, actual, got_ids
 
 
 def delete_verified_neon_rows(conn, day, verified_ids, expected_ids,
