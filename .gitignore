@@ -1,0 +1,8 @@
+# Local run artifacts — never committed
+job/out/
+job/logs/
+job/cache/
+*.log
+__pycache__/
+*.pyc
+.env
