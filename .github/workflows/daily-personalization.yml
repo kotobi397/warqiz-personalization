@@ -7,7 +7,16 @@ name: Daily personalization
 #   2. builds the recommendation model from reading events,
 #   3. computes trending books,
 #   4. generates one recommendation per eligible user,
-#   5. sends it via the deployed Supabase Edge Function send-fcm-push (FCM).
+#   5. sends it via the deployed Supabase Edge Function send-fcm-push (FCM),
+#   6. flushes yesterday's Neon events to archive.org as an ENCRYPTED
+#      file (personalization/events/YYYY-MM-DD.jsonl.enc, AES-256-GCM),
+#      deleting Neon rows ONLY after public-GET + decrypt + id-list
+#      verification, and prunes verified days older than 90 days,
+#   7. uploads trending.json + similar-books.json to archive.org
+#      (public aggregate files, no user data).
+# Steps 6-7 run only after steps 3-5, so trending/recommendations see
+# the events before the flush deletes them. --dry-run (manual runs)
+# makes every step describe-only: no sends, no PUTs, no deletes.
 # NO secrets are ever stored in this repo. All credentials come from
 # GitHub Actions secrets (repo Settings -> Secrets and variables -> Actions).
 
@@ -90,9 +99,16 @@ jobs:
           # Manual runs default to --dry-run (see workflow_dispatch input).
           # Scheduled runs send for real, subject to NOTIFICATION_POLICY.md
           # (1/user/day, token + recent activity, quiet hours, kill-switch).
+          # --upload publishes trending.json + similar-books.json to
+          # archive.org (aggregate public files). --flush-events flushes
+          # yesterday's Neon events encrypted (verify-before-delete);
+          # --prune-old-days is the 90-day ceiling for verified days.
+          # --dry-run makes all of them describe-only: no sends, no PUTs,
+          # no deletes. Flush runs AFTER trending/recommend/notify so the
+          # events are used before they are deleted.
           DRY_RUN_FLAG=""
           if [ "${{ inputs.dry_run }}" = "true" ]; then DRY_RUN_FLAG="--dry-run"; fi
-          python3 run_daily.py --download-catalog --build-model --trending --recommend --notify $DRY_RUN_FLAG
+          python3 run_daily.py --download-catalog --build-model --trending --recommend --notify --flush-events --prune-old-days --upload $DRY_RUN_FLAG
 
       - name: Upload run outputs
         if: always()
