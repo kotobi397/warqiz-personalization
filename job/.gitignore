@@ -1,0 +1,5 @@
+# Downloaded catalog cache (public data, ~130 MB) + local model + outputs.
+cache/
+out/
+*.pkl
+__pycache__/
