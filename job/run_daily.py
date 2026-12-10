@@ -37,6 +37,18 @@ Pipeline:
                              is verified live on archive.org — never on a
                              schedule. Test-only overrides --target-version
                              and --token-fixture REQUIRE --dry-run.
+    6f. --book-of-day: one book FCM push per day at 19:00
+                             Africa/Casablanca, from job/book_pool.json
+                             (rotation via the Neon book_notification_log;
+                             style rotates hook/question/challenge/
+                             reminder/book_of_day). Exactly once per
+                             (day, user_id); separate from the
+                             personalized 1/day budget. Triggered by the
+                             book-of-day-notify.yml workflow (schedule
+                             18:00 UTC + manual dispatch); --dry-run
+                             sends nothing. Test-only overrides
+                             --book-date and --token-fixture REQUIRE
+                             --dry-run.
     6. --upload            : PUT trending.json + similar-books.json.gz
                              (gzipped top-10 index; the plain 67 MB
                              similar-books.json is NOT uploaded anymore —
@@ -1014,6 +1026,377 @@ def run_app_update(args):
     return finish(0)
 
 
+# ---------------------------------------------------------------------------
+# --book-of-day (Warqiz daily book notification, built 2026-12-10)
+# ---------------------------------------------------------------------------
+# Owner order 2026-12-10 («مرة فالنهار» at 19:00 Africa/Casablanca):
+# ONE book push per day, in Warqiz's own style with varied slogans
+# (never a copy of Abjjad — decision 2026-12-10, examples approved).
+# Rules (all fail closed — a run that cannot prove a rule holds for a
+# user skips that user; a run that cannot prove the day is unsent
+# aborts and sends nothing):
+#   * Book: job/book_pool.json — curated pool of real kotobi.xyz books
+#     (every slug verified live against the site). One book per day;
+#     rotation is oldest-unsent-first via the Neon log, so no book
+#     repeats until the whole pool has been sent.
+#   * Style: rotates through hook / question / challenge / reminder /
+#     book_of_day (plus new_arrival only for pool entries flagged
+#     is_new) — never the same style two days in a row (the last SENT
+#     style is read from the log; the rotation advances past it).
+#   * Copy (Fusha): rendered from the pool entry (title, author, hook,
+#     hook_body, question, hero) by per-style templates. Never invent
+#     a quote from a book. No fake urgency, no fake discounts, no
+#     fake deadlines.
+#   * Targeting: Android app tokens only — a user is eligible only
+#     when at least one active token has a parseable
+#     warqiz-android/<version>+<build> user_agent (same parse as
+#     --app-update; web/unknown agents are skipped as
+#     "unknown_version"). One targeted send_fcm_push call per
+#     user_id, never send_to_all.
+#   * Tap: target_url "/book/<slug>" -> data.url
+#     https://kotobi.xyz/book/<slug>, which the app routes IN-APP
+#     (PushService.handleMessageData -> onBookSlugTap ->
+#     BookDetailScreen; no browser from any tap path). A web token
+#     that still receives it (user with both Android + web tokens)
+#     lands on the book's real web page — the correct fallback.
+#   * Idempotency: Neon table public.book_notification_log, key
+#     (day, user_id), checked BEFORE sending; the day's pick
+#     (book_slug, style) is read from the same log. A real run
+#     without the log aborts (fail closed). This log is SEPARATE
+#     from personalization_send_log and app_update_send_log: the
+#     19:00 book notice neither consumes nor is suppressed by the
+#     09:30 personalized 1/day budget. NOTE: users therefore receive
+#     TWO pushes a day (09:30 personalized + 19:00 book) — the
+#     owner's explicit "once a day" decision for this channel.
+#   * Quiet hours 23:00-08:00 Africa/Casablanca: drop, don't queue.
+#     19:00 is outside quiet hours. Kill-switch
+#     DISABLE_NOTIFICATIONS=true (shared — one switch pauses all
+#     pushes).
+#   * Trigger: GitHub Actions workflow book-of-day-notify.yml,
+#     schedule 18:00 UTC (= 19:00 Casablanca in winter; same
+#     fixed-UTC convention as daily-personalization.yml) +
+#     workflow_dispatch (dry_run defaults true). The workflow holds
+#     all secrets; no secret value ever lives in this repo or in
+#     the job log.
+#   * Test-only overrides --book-date / --token-fixture REQUIRE
+#     --dry-run (enforced below); they can never send for real.
+
+BOOK_CHANNEL = "book_of_day"
+BOOK_LOG_TABLE = "public.book_notification_log"
+BOOK_POOL_NAME = "book_pool.json"
+BOOK_STYLES = ["hook", "question", "challenge", "reminder", "book_of_day"]
+BOOK_TYPE = "book_of_day"
+
+
+def load_book_pool(pool_path=None):
+    """Load job/book_pool.json -> list of entries. Returns (pool, note).
+    An entry: {slug, title, author, hook, hook_body, question, hero?,
+    is_new?}. Never raises on a bad file — the caller aborts with the
+    note instead."""
+    path = pool_path or os.path.join(HERE, BOOK_POOL_NAME)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        pool = data.get("books") if isinstance(data, dict) else data
+        if not isinstance(pool, list) or not pool:
+            return [], f"book pool {path} is empty or malformed"
+        good = []
+        for e in pool:
+            if (isinstance(e, dict) and e.get("slug") and e.get("title")
+                    and e.get("hook")):
+                good.append(e)
+        if not good:
+            return [], f"book pool {path} has no usable entries"
+        return good, f"{len(good)} books in pool {path}"
+    except Exception as e:
+        return [], f"book pool unreadable ({path}): {e}"
+
+
+def render_book_notification(entry, style):
+    """(title, body, target_url) for a pool entry + style, in Fusha.
+    Only pool fields are used — no invented quotes, no fake urgency,
+    no fake discounts, no fake deadlines."""
+    title = entry["title"]
+    author = entry.get("author") or ""
+    slug = entry["slug"]
+    hook = entry["hook"]
+    target = f"/book/{slug}"
+    if style == "hook":
+        body = (f"«{title}» بانتظارك — "
+                f"{entry.get('hook_body') or 'افتح أول صفحة.'}")
+        return hook, body, target
+    if style == "question":
+        q = entry.get("question") or hook
+        return (q, f"«{title}» لـ {author} — افتح الكتاب واعرف الجواب.",
+                target)
+    if style == "challenge":
+        hero = entry.get("hero") or ""
+        if hero:
+            body = (f"{hero} ينتظرك في «{title}» — "
+                    f"أكمل من حيث توقفت.")
+        else:
+            body = f"«{title}» بانتظارك — أكمل من حيث توقفت."
+        return "عشر صفحات الليلة تكفي لتغيّر مزاجك 📖", body, target
+    if style == "reminder":
+        return ("كتابك ينتظرك حيث توقفت 📖",
+                f"«{title}» — صفحة واحدة اليوم خير من لا شيء.", target)
+    if style == "new_arrival":
+        return f"وصل حديثاً: {title} — {author}", hook, target
+    # book_of_day (default)
+    return f"كتاب اليوم: {title} — {author}", hook, target
+
+
+def pick_book_of_day(pool, today, sent_slugs, last_style):
+    """(entry, style) for a date. Rotation: first pool entry whose
+    slug was never sent; when every slug was sent, start over from
+    the top of the pool (oldest-first by pool order). Style rotates
+    by day ordinal and advances past the last SENT style, so two
+    consecutive sends never share a style."""
+    remaining = [e for e in pool if e["slug"] not in sent_slugs]
+    entry = remaining[0] if remaining else pool[0]
+    styles = list(BOOK_STYLES)
+    if entry.get("is_new"):
+        styles = styles + ["new_arrival"]
+    idx = today.toordinal() % len(styles)
+    style = styles[idx]
+    if last_style and style == last_style:
+        style = styles[(idx + 1) % len(styles)]
+    return entry, style
+
+
+def book_log_conn():
+    """Open a Neon connection for the daily book log, creating the
+    table if needed. Returns (conn, note) — conn is None when the
+    log is unavailable; the caller then ABORTS a real run (fail
+    closed) and only dry-runs with in-run dedup."""
+    url = os.environ.get("NEON_DATABASE_URL", "")
+    if not url:
+        return None, "NEON_DATABASE_URL unset — cross-run dedup unavailable"
+    try:
+        import psycopg2
+    except ImportError:
+        return None, "psycopg2 not installed — cross-run dedup unavailable"
+    try:
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute(
+            f"CREATE TABLE IF NOT EXISTS {BOOK_LOG_TABLE} ("
+            "day date NOT NULL, "
+            "user_id uuid NOT NULL, "
+            "book_slug text NOT NULL, "
+            "style text NOT NULL, "
+            "title text NULL, "
+            "sent_at timestamptz NOT NULL DEFAULT now(), "
+            "PRIMARY KEY (day, user_id))")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS book_notification_log_slug_idx "
+            f"ON {BOOK_LOG_TABLE} (book_slug)")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS book_notification_log_day_idx "
+            f"ON {BOOK_LOG_TABLE} (day)")
+        conn.commit()
+        return conn, "book send log ready"
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None, f"book send-log setup failed: {e}"
+
+
+def run_book_of_day(args):
+    """--book-of-day: one book push per eligible Android user.
+    Returns an exit code (0 = done, 2 = bad test override, 3 =
+    aborted, sent nothing). Writes
+    job/logs/book-of-day-<Casablanca-date>.json (considered /
+    eligible / skipped with reasons / sends with send-fcm-push
+    responses)."""
+    if getattr(args, "book_date", None):
+        try:
+            today = datetime.strptime(
+                args.book_date, "%Y-%m-%d").date()
+        except Exception:
+            print(f"  ABORT: bad --book-date {args.book_date!r} "
+                  f"(want YYYY-MM-DD)")
+            return 2
+    else:
+        today = casablanca_now().date()
+    log_dir = os.path.join(HERE, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    summary = {"channel": BOOK_CHANNEL, "date": today.isoformat(),
+               "book_slug": None, "book_title": None, "style": None,
+               "considered": 0, "eligible": 0, "sent": 0, "failed": 0,
+               "would_send": 0, "skipped": {}, "sends": [],
+               "kill_switch": False, "quiet_hours": False,
+               "dry_run": bool(args.dry_run), "aborted": None}
+
+    def skip(reason):
+        summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
+
+    def finish(code):
+        log_path = os.path.join(
+            log_dir, f"book-of-day-{today.isoformat()}.json")
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+        print(f"== book-of-day: date={summary['date']} "
+              f"book={summary['book_slug']} style={summary['style']} "
+              f"considered={summary['considered']} "
+              f"eligible={summary['eligible']} sent={summary['sent']} "
+              f"failed={summary['failed']} "
+              f"would_send={summary['would_send']} "
+              f"skipped={summary['skipped']} "
+              f"aborted={summary['aborted']} -> {log_path}")
+        return code
+
+    # Test-only overrides can never send for real.
+    if (getattr(args, "book_date", None)
+            or getattr(args, "token_fixture", None)) and not args.dry_run:
+        summary["aborted"] = ("--book-date / --token-fixture are "
+                              "test-only and require --dry-run")
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(2)
+
+    if os.environ.get("DISABLE_NOTIFICATIONS", "").lower() == "true":
+        summary["kill_switch"] = True
+        summary["aborted"] = "kill-switch DISABLE_NOTIFICATIONS=true"
+        print("  kill-switch DISABLE_NOTIFICATIONS=true — sending nothing")
+        return finish(0)
+    if in_quiet_hours():
+        summary["quiet_hours"] = True
+        summary["aborted"] = (f"quiet hours in Casablanca "
+                              f"({casablanca_now().strftime('%H:%M')}) — "
+                              f"dropped, not queued")
+        print(f"  quiet hours in Casablanca "
+              f"({casablanca_now().strftime('%H:%M')}) — sending nothing")
+        return finish(0)
+
+    pool, pool_note = load_book_pool(getattr(args, "book_pool", None))
+    print(f"  pool: {pool_note}")
+    if not pool:
+        summary["aborted"] = f"book pool unavailable: {pool_note}"
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(3)
+
+    # Recipients: live service-role token read, or a test fixture.
+    fixture = getattr(args, "token_fixture", None)
+    if fixture:
+        try:
+            with open(fixture, encoding="utf-8") as f:
+                rows = json.load(f)
+            per_user = {}
+            for row in rows:
+                uid = str(row.get("user_id") or "")
+                if not uid:
+                    continue
+                build = parse_warqiz_build(row.get("user_agent"))
+                if uid not in per_user:
+                    per_user[uid] = build
+                elif build is not None and (per_user[uid] is None
+                                            or build < per_user[uid]):
+                    per_user[uid] = build
+            token_note = f"fixture {fixture}: {len(per_user)} users"
+        except Exception as e:
+            summary["aborted"] = f"token fixture unreadable: {e}"
+            print(f"  ABORT: {summary['aborted']}")
+            return finish(2)
+    else:
+        per_user, token_note = fetch_app_token_users()
+    print(f"  tokens: {token_note}")
+    if not per_user and not fixture:
+        summary["aborted"] = "no active-token users found — sending nothing"
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(0)
+
+    # Idempotency log (checked BEFORE any send). A real run without
+    # the log aborts — exactly-once-per-day must not be guessed.
+    conn, log_note = (None, "fixture/dry-run: log not opened")
+    sent_slugs = set()
+    last_style = None
+    already_today = set()
+    if not fixture:
+        conn, log_note = book_log_conn()
+    print(f"  send log: {log_note}")
+    if conn is not None:
+        cur = conn.cursor()
+        cur.execute(f"SELECT DISTINCT book_slug FROM {BOOK_LOG_TABLE}")
+        sent_slugs = {str(r[0]) for r in cur.fetchall()}
+        cur.execute(f"SELECT style FROM {BOOK_LOG_TABLE} "
+                    f"WHERE day < %s ORDER BY day DESC LIMIT 1",
+                    (today.isoformat(),))
+        row = cur.fetchone()
+        last_style = str(row[0]) if row else None
+        cur.execute(f"SELECT user_id FROM {BOOK_LOG_TABLE} "
+                    f"WHERE day = %s", (today.isoformat(),))
+        already_today = {str(r[0]) for r in cur.fetchall()}
+        print(f"  sent slugs so far: {len(sent_slugs)}; "
+              f"last style: {last_style}; "
+              f"already sent today: {len(already_today)} users")
+    elif not args.dry_run:
+        summary["aborted"] = ("book send log unavailable — refusing "
+                              "to send without idempotency "
+                              "(see log note above)")
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(3)
+
+    entry, style = pick_book_of_day(pool, today, sent_slugs, last_style)
+    title, body, target = render_book_notification(entry, style)
+    summary["book_slug"] = entry["slug"]
+    summary["book_title"] = entry["title"]
+    summary["style"] = style
+    print(f"  pick: {entry['slug']} ({entry['title']}) style={style}")
+    print(f"  title: {title}")
+    print(f"  body: {body}")
+    print(f"  target: {target}")
+    if already_today and not args.dry_run:
+        summary["aborted"] = (f"already sent today to "
+                              f"{len(already_today)} users — sending "
+                              f"nothing")
+        print(f"  ABORT: {summary['aborted']}")
+        return finish(0)
+
+    can_send = not args.dry_run
+    summary["considered"] = len(per_user)
+    for uid in sorted(per_user):
+        installed = per_user[uid]
+        if installed is None:
+            skip("unknown_version")
+            continue
+        if uid in already_today:
+            skip("already_notified")
+            continue
+        summary["eligible"] += 1
+        entry_out = {"user_id": uid,
+                     "installed_build": installed,
+                     "title": title, "body": body,
+                     "target_url": target}
+        if not can_send:
+            summary["would_send"] += 1
+            summary["sends"].append({**entry_out, "mode": "would-send"})
+            continue
+        ok, status, data = send_fcm_push(uid, title, body, target,
+                                         BOOK_TYPE)
+        entry_out = {**entry_out, "ok": ok, "status": status,
+                     "response": data}
+        summary["sends"].append(entry_out)
+        if ok and isinstance(data, dict) and data.get("sent", 0) >= 1:
+            summary["sent"] += 1
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(
+                    f"INSERT INTO {BOOK_LOG_TABLE} "
+                    "(day, user_id, book_slug, style, title) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT (day, user_id) DO NOTHING",
+                    (today.isoformat(), uid, entry["slug"], style,
+                     entry["title"]))
+                conn.commit()
+        else:
+            summary["failed"] += 1
+    if conn is not None:
+        conn.close()
+    return finish(0)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1033,6 +1416,15 @@ def main(argv=None):
                     help="notify users on older Warqiz builds about the "
                     "new live version (exactly once per user per "
                     "version; manual release trigger only)")
+    ap.add_argument("--book-of-day", action="store_true",
+                    help="send the daily book notification (one book, "
+                    "rotating slogan style; scheduled 19:00 "
+                    "Africa/Casablanca via book-of-day-notify.yml)")
+    ap.add_argument("--book-pool", metavar="FILE",
+                    help="book pool JSON (default job/book_pool.json)")
+    ap.add_argument("--book-date", metavar="YYYY-MM-DD",
+                    help="test-only date override for the pick; "
+                    "REQUIRES --dry-run")
     ap.add_argument("--target-version", metavar="NAME+CODE",
                     help="test-only override for the latest version "
                     "(e.g. 1.7.3+25); REQUIRES --dry-run, skips the "
@@ -1232,6 +1624,13 @@ def main(argv=None):
         print("== step 6e: app-update notification "
               "(users on older builds, new live version)")
         rc = run_app_update(args)
+        if rc:
+            return rc
+
+    if args.book_of_day:
+        print("== step 6f: book-of-the-day notification "
+              "(19:00 Africa/Casablanca)")
+        rc = run_book_of_day(args)
         if rc:
             return rc
 
