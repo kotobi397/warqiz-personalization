@@ -1,0 +1,98 @@
+name: Book-of-day notification
+
+# Daily Warqiz book push (owner order 2026-12-10: ONE notification per
+# day at 19:00 Africa/Casablanca, «مرة فالنهار», in Warqiz's own style
+# with varied slogans — never a copy of Abjjad).
+# Runs job/run_daily.py --book-of-day: picks one real book from
+# job/book_pool.json (rotation via the Neon book_notification_log,
+# never a recent repeat), renders title/body in a rotating slogan
+# style (Fusha), and sends one targeted FCM push per Android-token
+# user via the deployed send-fcm-push function (target_url
+# /book/<slug> — tap opens the book INSIDE the Warqiz app).
+# Secrets come from GitHub Actions secrets only; no secret value is
+# ever stored in this repo.
+# NOTE: this workflow file is a NEW workflow file — it must land via
+# the GitHub web UI (the Muse GitHub App has no Workflows permission),
+# exactly like app-update-notify.yml did on 2026-12-09.
+
+on:
+  schedule:
+    # 18:00 UTC every day = 19:00 Africa/Casablanca (UTC+1 in winter;
+    # same fixed-UTC convention as daily-personalization.yml: during
+    # Ramadan, when Casablanca is UTC+0, this fires at 18:00 local).
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: compute the notification but send NOTHING'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: book-of-day-notify
+  cancel-in-progress: false
+
+jobs:
+  notify-book:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      # Public function URL (not a secret value); override via secret if it moves.
+      FCM_FUNCTION_URL: ${{ secrets.FCM_FUNCTION_URL || 'https://gqkxdyuswwdxcphbzomu.supabase.co/functions/v1/send-fcm-push' }}
+      # Shared secret for send-fcm-push: the deployed function rejects
+      # every call without header X-FCM-Secret == FCM_SHARED_SECRET.
+      # job/run_daily.py sends it from this env var only.
+      FCM_SHARED_SECRET: ${{ secrets.FCM_SHARED_SECRET }}
+      DISABLE_NOTIFICATIONS: 'false'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f job/requirements.txt ]; then pip install -r job/requirements.txt; fi
+
+      - name: Guard - job entry point and book pool must exist
+        run: |
+          if [ ! -f job/run_daily.py ]; then
+            echo "::error::job/run_daily.py is missing. The job code has not landed in this repo yet - nothing to run."
+            exit 1
+          fi
+          if [ ! -f job/book_pool.json ]; then
+            echo "::error::job/book_pool.json is missing. The book pool has not landed in this repo yet - nothing to run."
+            exit 1
+          fi
+
+      - name: Send the book of the day
+        run: |
+          cd job
+          # Manual runs default to --dry-run (see workflow_dispatch input).
+          # Scheduled runs send for real, subject to the --book-of-day
+          # rules (1/day via the Neon book_notification_log, Android
+          # tokens only, quiet hours, kill-switch).
+          # --dry-run makes the run describe-only: no sends, no log rows.
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then DRY_RUN_FLAG="--dry-run"; fi
+          python3 run_daily.py --book-of-day $DRY_RUN_FLAG
+
+      - name: Upload run outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: book-of-day-outputs-${{ github.run_id }}
+          path: |
+            job/logs/
+          retention-days: 30
+          if-no-files-found: ignore
