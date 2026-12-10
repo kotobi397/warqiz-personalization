@@ -1,14 +1,20 @@
 name: App-update notification
 
-# Manual Warqiz app-update push (job/run_daily.py --app-update).
-# Triggered by hand, right after a new APK is verified live on
-# archive.org — NEVER on a schedule. One targeted FCM push per user
-# on an older build, exactly once per (user, version_code), via the
-# deployed send-fcm-push function (X-FCM-Secret header).
+# Automatic Warqiz app-update push (job/run_daily.py --app-update).
+# Owner order 2026-12-10 «يجب ان يكون تلقائي»: a schedule checks the
+# version gate every 4 hours and sends automatically when a new APK is
+# live on archive.org AND the site endpoint agrees — no manual dispatch
+# needed. One targeted FCM push per user on an older build, exactly
+# once per (user, version_code), via the deployed send-fcm-push
+# function (X-FCM-Secret header).
 #
 # Safety, in order:
-#   1. dry_run defaults to TRUE — a dispatch with no inputs sends
-#      nothing; it only logs what WOULD be sent.
+#   1. Manual dispatches default to dry_run TRUE — a dispatch with no
+#      inputs sends nothing; it only logs what WOULD be sent.
+#      Scheduled runs always send for real (that is the automatic
+#      behaviour the owner ordered); the job still sends zero when
+#      no new version is live, because every user is already in the
+#      idempotency log for the live version.
 #   2. The job itself aborts (sends zero) on quiet hours 23:00-08:00
 #      Africa/Casablanca, on DISABLE_NOTIFICATIONS=true, on any
 #      disagreement between archive.org metadata and the site
@@ -24,6 +30,19 @@ name: App-update notification
 # Actions). No secret values are printed in logs.
 
 on:
+  schedule:
+    # Every 4 hours — 01:00, 05:00, 09:00, 13:00, 17:00, 21:00 UTC.
+    # Winter (Casablanca UTC+1) that is 02:00, 06:00, 10:00, 14:00,
+    # 18:00, 22:00 local; Ramadan (UTC+0) the same UTC hours are
+    # 01:00, 05:00, 09:00, 13:00, 17:00, 21:00 local. The two night
+    # runs fall in quiet hours (23:00-08:00 local) and drop
+    # harmlessly; the four daytime runs are the senders, so a new
+    # version live in the daytime is announced within ~4 hours
+    # (worst case ~12h for a release landing after 22:00 local).
+    # Staggered away from the siblings: the personalized push runs
+    # 08:30 UTC and book-of-day runs 18:00 UTC — this workflow never
+    # shares a minute with either.
+    - cron: '0 1,5,9,13,17,21 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -81,12 +100,22 @@ jobs:
       - name: Notify users on older builds
         run: |
           cd job
-          # Manual runs default to --dry-run (see workflow_dispatch input).
-          # A real run sends only after the new APK is verified live on
-          # archive.org AND the site endpoint agrees (the job enforces
-          # both); quiet hours and the kill-switch abort the run.
+          # Scheduled runs ALWAYS send for real (owner order 2026-12-10:
+          # update notifications are automatic). A scheduled run sends
+          # only after the new APK is verified live on archive.org AND
+          # the site endpoint agrees (the job enforces both); quiet
+          # hours and the kill-switch abort the run; and a run with no
+          # new version sends nothing, because every user is already
+          # in the idempotency log for the live version.
+          # Manual dispatches default to --dry-run (see the
+          # workflow_dispatch input); pass dry_run: false for a real
+          # on-demand send.
           DRY_RUN_FLAG=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then DRY_RUN_FLAG="--dry-run"; fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            DRY_RUN_FLAG=""
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then
+            DRY_RUN_FLAG="--dry-run"
+          fi
           TARGET_FLAG=""
           if [ -n "${{ inputs.target_version }}" ]; then TARGET_FLAG="--target-version ${{ inputs.target_version }}"; fi
           python3 run_daily.py --app-update $DRY_RUN_FLAG $TARGET_FLAG
