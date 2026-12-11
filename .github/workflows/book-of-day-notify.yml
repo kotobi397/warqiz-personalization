@@ -20,7 +20,7 @@ on:
     # 18:00 UTC every day = 19:00 Africa/Casablanca (UTC+1 in winter;
     # same fixed-UTC convention as daily-personalization.yml: during
     # Ramadan, when Casablanca is UTC+0, this fires at 18:00 local).
-    - cron: '0 18 * * *'
+    - cron: '0 19 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
